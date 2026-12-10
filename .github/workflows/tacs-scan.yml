@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Y2038.com LLC
+#
+# Informational deterministic TACS scan. Review candidates never fail this workflow;
+# installation, configuration, scan, validation and upload failures do.
+
+name: TACS deterministic scan
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tacs-scan-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Full commit SHA of y2038-com/time_assurance_code_scanner. Change only by reviewed PR.
+  TACS_REVISION: 9ca6e740eba5a07e1a9ca69678c919790584819a
+  TACS_SCAN_ROOT: src
+  TACS_ENV_CONFIG: .tacs/target.env_config.json
+  TACS_MIN_RISK: medium
+  TACS_HELPER: .github/scripts/tacs_report.py
+
+jobs:
+  scan:
+    name: Deterministic time-rollover scan (informational)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install TACS at the pinned revision
+        run: |
+          python -m venv "$RUNNER_TEMP/tacs-venv"
+          "$RUNNER_TEMP/tacs-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/tacs-venv/bin/python" -m pip install \
+            "time-assurance-code-scanner @ git+https://github.com/y2038-com/time_assurance_code_scanner.git@${TACS_REVISION}"
+          echo "$RUNNER_TEMP/tacs-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Verify installed scanner identity
+        run: |
+          python "$TACS_HELPER" verify-install --expected-revision "$TACS_REVISION"
+          tacs version
+
+      - name: Test consumer helper
+        run: python -m unittest discover -s tests -v
+
+      - name: Verify consumer checkout
+        run: |
+          echo "Checked-out revision: $(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Locate packaged rule catalog
+        run: |
+          rules="$(python "$TACS_HELPER" rules-path)"
+          echo "TACS_RULES=$rules" >> "$GITHUB_ENV"
+
+      - name: Validate target environment config
+        run: python "$TACS_HELPER" validate-env "$TACS_ENV_CONFIG"
+
+      - name: Run deterministic scan
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir tacs-work tacs-output
+          cd tacs-work
+          tacs scan \
+            --root "$GITHUB_WORKSPACE/$TACS_SCAN_ROOT" \
+            --rules "$TACS_RULES" \
+            --env-config "$GITHUB_WORKSPACE/$TACS_ENV_CONFIG" \
+            --llm none \
+            --min-risk "$TACS_MIN_RISK" \
+            --out "$RUNNER_TEMP/tacs-output/findings.json"
+
+      - name: Validate report and assemble artifact
+        env:
+          ARTIFACT_NAME: tacs-scan-${{ github.run_id }}-${{ github.run_attempt }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python "$TACS_HELPER" finalize \
+            --report "$RUNNER_TEMP/tacs-output/findings.json" \
+            --env-config "$TACS_ENV_CONFIG" \
+            --scan-root "$TACS_SCAN_ROOT" \
+            --expected-tacs-revision "$TACS_REVISION" \
+            --repository "$GITHUB_REPOSITORY" \
+            --checkout-sha "$GITHUB_SHA" \
+            --pr-head-sha "$PR_HEAD_SHA" \
+            --event-name "$GITHUB_EVENT_NAME" \
+            --min-risk "$TACS_MIN_RISK" \
+            --artifact-name "$ARTIFACT_NAME" \
+            --artifact-dir "$RUNNER_TEMP/tacs-artifact" \
+            --summary-out "$RUNNER_TEMP/tacs-summary.md"
+
+      - name: Verify artifact contents
+        run: python "$TACS_HELPER" verify-artifact --artifact-dir "$RUNNER_TEMP/tacs-artifact"
+
+      - name: Upload scan artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tacs-scan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/tacs-artifact/findings.json
+            ${{ runner.temp }}/tacs-artifact/env_config.json
+            ${{ runner.temp }}/tacs-artifact/provenance.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish job summary
+        run: cat "$RUNNER_TEMP/tacs-summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report unsuccessful run
+        if: failure()
+        run: |
+          {
+            echo "## TACS deterministic scan (informational)"
+            echo
+            echo "**TACS workflow unsuccessful.** One or more workflow steps failed. See the failed step's log for details. A successful time-assurance assessment must not be inferred from this workflow run."
+          } >> "$GITHUB_STEP_SUMMARY"
