@@ -1,0 +1,13 @@
+# Build outputs
+/demo
+*.o
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.ruff_cache/
+
+# Local scan output when scanning from the repository root
+/results/
+/findings.json
