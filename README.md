@@ -10,9 +10,9 @@ This repository is a consumer of TACS, not part of it. It uses only the public `
 command, the rule catalog and environment schema shipped in the TACS package, and a small
 helper script of its own.
 
-Current scope: deterministic, artifact-based CI integration. TACS findings are not
-uploaded to GitHub code scanning, there is no SARIF output, and there is no released
-TACS GitHub Action; a future Action is planned in
+Current scope: deterministic, artifact-based CI integration, plus an optional SARIF
+code-scanning pilot workflow. A supported reusable TACS GitHub Action is still future
+work under
 [TACS issue #31](https://github.com/y2038-com/time_assurance_code_scanner/issues/31).
 
 ## What the workflow does
@@ -47,12 +47,42 @@ do, and the job summary then says the run was unsuccessful.
 To inspect a run, open it under the repository's **Actions** tab: the summary appears on
 the run page and the artifact under **Artifacts**.
 
-### Pinned scanner snapshot
 
-`TACS_REVISION` is a development commit of TACS that includes changes made after the
-0.2.0 release. That snapshot still reports package version `0.2.0`, but it is not the
-released 0.2.0 distribution, so the version string alone does not identify the scanner.
-Provenance records both the version and the exact commit.
+### SARIF code-scanning pilot
+
+[`.github/workflows/tacs-sarif.yml`](.github/workflows/tacs-sarif.yml) is a separate pilot
+that installs a newer TACS revision with SARIF export, renders `findings.sarif`, and
+uploads it to GitHub code scanning. It does **not** replace the artifact-only workflow.
+
+| Item | Value |
+| --- | --- |
+| Workflow | `tacs-sarif.yml` (scan job + upload job) |
+| TACS revision | `a617ac7bbc8d047f18c2c64c02c9ff744bf75300` (package version still `0.2.0`) |
+| Triggers | pushes to `feature-sarif-code-scanning-pilot`; optional `workflow_dispatch` |
+| Analysis category | `/tacs/deterministic/ilp32_signed_32bit` |
+| Artifact | `tacs-sarif-results` (`findings.json`, `env_config.json`, `provenance.json`, `findings.sarif`) |
+| Upload action | `github/codeql-action/upload-sarif` @ `536ab0cf…` (v4.39.7) |
+
+The scan job uses `contents: read` only. The upload job adds `security-events: write`,
+re-checks out the scanned revision, verifies artifact digests, and uploads the
+**pre-upload** SARIF. The official upload action may enrich fingerprints before
+submission; retained artifact bytes are the pre-upload document.
+
+Findings are candidates for human review, not confirmed defects.
+A clean scan does not establish that the code is free of time rollover risks.
+GitHub alert severity is a downstream presentation choice and must not be read as
+confirmed vulnerability severity.
+
+
+### Pinned scanner snapshots
+
+Each workflow pins its own full TACS commit. Package version may still report `0.2.0`,
+so provenance records both the version and the exact commit.
+
+| Workflow | `TACS_REVISION` |
+| --- | --- |
+| `tacs-scan.yml` (Phase 1B artifact) | `9ca6e740eba5a07e1a9ca69678c919790584819a` |
+| `tacs-sarif.yml` (SARIF pilot) | `a617ac7bbc8d047f18c2c64c02c9ff744bf75300` |
 
 ## Target configuration
 
@@ -182,8 +212,9 @@ A reusable TACS GitHub Action is planned in
 
 ## Security and trust
 
-- The workflow uses `pull_request`, never `pull_request_target`. Pull requests from forks
-  run with a read-only token and no secrets; there are none to expose.
+- The artifact workflow uses `pull_request`, never `pull_request_target`. The SARIF pilot
+  is limited to the trusted feature branch (and optional manual dispatch) during this
+  phase; it does not use `pull_request_target` and does not elevate fork PRs.
 - The workflow, scanner pin, helper and target configuration all come from the revision
   being tested, so a pull request can change what is scanned and how it is reported.
   Treat results as informational; the scan is not a required check.
