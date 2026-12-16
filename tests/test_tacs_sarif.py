@@ -295,6 +295,35 @@ class SarifValidationTests(unittest.TestCase):
         report["meta"]["assessment_summary"]["findings"] = 0
         self.assertTrue(any("qualification" in p for p in self.problems(report, sarif)))
 
+    def test_missing_report_and_missing_sarif_are_not_zero_results(self):
+        missing_report = self.root / "missing-report.json"
+        missing_sarif = self.root / "missing.sarif"
+        present_report = self.root / "report.json"
+        present_sarif = self.root / "findings.sarif"
+        candidates = demo_candidates()
+        present_report.write_text(json.dumps(make_report_for(candidates)), encoding="utf-8")
+        present_sarif.write_text(json.dumps(make_sarif(candidates)), encoding="utf-8")
+        for report, sarif, marker in (
+            (missing_report, present_sarif, "cannot read report"),
+            (present_report, missing_sarif, "cannot read SARIF"),
+        ):
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = tacs_report.main(
+                    [
+                        "validate-sarif",
+                        "--report",
+                        str(report),
+                        "--sarif",
+                        str(sarif),
+                        "--checkout-root",
+                        str(self.root),
+                    ]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn(marker, err.getvalue())
+            self.assertNotIn("SARIF valid: 0", err.getvalue())
+
     def test_bad_uri_and_out_of_range_line(self):
         candidates = demo_candidates()
         report = make_report_for(candidates)
