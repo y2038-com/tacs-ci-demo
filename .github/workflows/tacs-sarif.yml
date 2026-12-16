@@ -9,7 +9,9 @@ name: TACS SARIF code-scanning pilot
 
 on:
   push:
-    branches: [feature-sarif-code-scanning-pilot]
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions: {}
@@ -31,6 +33,12 @@ env:
 jobs:
   scan:
     name: Deterministic scan and SARIF render
+    # Same-repository pull requests only. Fork and Dependabot PRs are skipped.
+    # Push and manual dispatch stay available for the default branch after merge.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.actor != 'dependabot[bot]')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -166,6 +174,13 @@ jobs:
   upload:
     name: Upload SARIF to code scanning
     needs: scan
+    # A failed or skipped scan must not upload. Privileged upload stays on the
+    # same trusted events as the scan job.
+    if: >-
+      needs.scan.result == 'success' &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor != 'dependabot[bot]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -226,6 +241,8 @@ jobs:
           CANDIDATE_COUNT: ${{ needs.scan.outputs.candidate_count }}
           SARIF_SHA256: ${{ needs.scan.outputs.sarif_sha256 }}
           SARIF_ID: ${{ steps.upload.outputs.sarif-id }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           {
             echo "## TACS SARIF upload"
@@ -238,6 +255,8 @@ jobs:
             echo "| SARIF results | $CANDIDATE_COUNT |"
             echo "| Pre-upload SARIF SHA-256 | \`$SARIF_SHA256\` |"
             echo "| Upload SARIF ID | \`$SARIF_ID\` |"
+            echo "| Event | \`$EVENT_NAME\` |"
+            echo "| Pull request head | \`${PR_HEAD_SHA:-n/a}\` |"
             echo "| Processing | wait-for-processing=true (action reported success) |"
             echo
             echo "Findings are candidates for human review, not confirmed defects."
