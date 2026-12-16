@@ -41,6 +41,21 @@ MIN_RISKS = ("low", "medium", "high")
 CANDIDATE_RISKS = ("high", "medium", "low")
 ARTIFACT_FILES = ("findings.json", "env_config.json", "provenance.json")
 EVIDENCE_FILES = {"report": "findings.json", "environment_config": "env_config.json"}
+SARIF_ARTIFACT_FILES = (
+    "findings.json",
+    "env_config.json",
+    "provenance.json",
+    "findings.sarif",
+)
+SARIF_EVIDENCE_FILES = {
+    "report": "findings.json",
+    "environment_config": "env_config.json",
+    "sarif": "findings.sarif",
+}
+DEFAULT_SARIF_CATEGORY = "/tacs/deterministic/ilp32_signed_32bit"
+DEFAULT_SARIF_PATH_PREFIX = "src"
+SARIF_VERSION = "2.1.0"
+FINGERPRINT_PROPERTY = "tacs/v1"
 CANDIDATE_SUMMARY_KEYS = ("total", "grouped", "ungrouped", "functions_with_candidates", "findings")
 ASSESSMENT_COUNT_KEYS = (
     "total",
@@ -484,6 +499,554 @@ def verify_artifact(artifact_dir: Path) -> dict[str, Any]:
     return provenance
 
 
+
+# --- SARIF pilot helpers ---------------------------------------------------------------------
+
+
+def _require_object(value: Any, where: str, problems: list[str]) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        problems.append(f"{where} must be a JSON object")
+        return None
+    return value
+
+
+def _bounded_problem(message: str) -> str:
+    """Return a short diagnostic that does not echo untrusted URI or source text."""
+    text = " ".join(message.split())
+    return text[:180]
+
+
+def _decode_artifact_uri(uri: str) -> str:
+    from urllib.parse import unquote
+
+    if not isinstance(uri, str) or not uri or len(uri) > 512:
+        raise CheckError(_bounded_problem("SARIF artifact URI is not a safe repository-relative path"))
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in uri):
+        raise CheckError(_bounded_problem("SARIF artifact URI contains a control character"))
+    if uri.startswith("/") or "://" in uri or uri.startswith("\\"):
+        raise CheckError(_bounded_problem("SARIF artifact URI is not a safe repository-relative path"))
+    # Reject malformed percent-encoding rather than silently repairing it.
+    index = 0
+    while index < len(uri):
+        if uri[index] == "%":
+            hex_digits = uri[index + 1 : index + 3]
+            if len(hex_digits) != 2 or any(ch not in "0123456789abcdefABCDEF" for ch in hex_digits):
+                raise CheckError(_bounded_problem("SARIF artifact URI has malformed percent-encoding"))
+            index += 3
+            continue
+        index += 1
+    decoded = unquote(uri)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded):
+        raise CheckError(_bounded_problem("SARIF artifact URI decodes to a control character"))
+    parts = PurePosixPath(decoded).parts
+    if not parts or ".." in parts or "." in parts or parts[0] in ("/", "\\"):
+        raise CheckError(_bounded_problem("SARIF artifact URI escapes the repository"))
+    if any(part in ("", ".", "..") for part in parts):
+        raise CheckError(_bounded_problem("SARIF artifact URI escapes the repository"))
+    return PurePosixPath(*parts).as_posix()
+
+
+def expected_artifact_uri(candidate_file: str, path_prefix: str) -> str:
+    """Map a scan-root-relative candidate path to the repository-relative SARIF URI."""
+    if not isinstance(candidate_file, str) or not candidate_file:
+        raise CheckError(_bounded_problem("candidate file path is missing"))
+    relative = PurePosixPath(candidate_file)
+    if relative.is_absolute() or ".." in relative.parts or "." in relative.parts:
+        raise CheckError(_bounded_problem("candidate file path is not a safe scan-root-relative path"))
+    prefix = path_prefix.strip("/")
+    if prefix:
+        prefix_path = PurePosixPath(prefix)
+        if prefix_path.is_absolute() or ".." in prefix_path.parts:
+            raise CheckError(_bounded_problem("SARIF path prefix is not a safe relative path"))
+        return f"{prefix_path.as_posix()}/{relative.as_posix()}"
+    return relative.as_posix()
+
+
+def expected_sarif_rule_id(candidate: dict[str, Any]) -> str | None:
+    """Documented public mapping: catalog rule_id, otherwise TACS-DISC-<discovery_method>."""
+    rule_id = candidate.get("rule_id")
+    if isinstance(rule_id, str) and rule_id:
+        return rule_id
+    method = candidate.get("discovery_method")
+    if isinstance(method, str) and method and all(ch.isalnum() or ch == "_" for ch in method):
+        return f"TACS-DISC-{method}"
+    return None
+
+
+def resolve_checkout_file(checkout_root: Path, uri: str) -> Path:
+    """Resolve a repository-relative SARIF URI without following symlinks."""
+    relative = _decode_artifact_uri(uri)
+    root = checkout_root.resolve(strict=True)
+    current = root
+    for part in PurePosixPath(relative).parts:
+        current = current / part
+        if current.is_symlink():
+            raise CheckError(_bounded_problem("SARIF artifact URI traverses a symlink"))
+        try:
+            current.relative_to(root)
+        except ValueError as exc:
+            raise CheckError(_bounded_problem("SARIF artifact URI resolves outside the checkout")) from exc
+    if not current.is_file():
+        raise CheckError(_bounded_problem("SARIF artifact URI does not resolve to a regular file"))
+    return current
+
+
+def _run_qualification_problems(run: dict[str, Any]) -> list[str]:
+    """Both established qualifications are guaranteed at run level, including zero results."""
+    problems: list[str] = []
+    props = run.get("properties")
+    if not isinstance(props, dict):
+        problems.append("runs[0].properties must be a JSON object")
+    else:
+        quals = props.get("tacsQualifications")
+        if not isinstance(quals, list):
+            problems.append("runs[0].properties.tacsQualifications must be a JSON array")
+        else:
+            for sentence in QUALIFICATIONS:
+                if sentence not in quals:
+                    problems.append("run-level qualification is missing")
+                    break
+        status = props.get("tacsAnalysisStatus")
+        if status != "not_requested":
+            problems.append("runs[0].properties.tacsAnalysisStatus is not deterministic not_requested")
+    driver = ((run.get("tool") or {}).get("driver") or {}) if isinstance(run.get("tool"), dict) else {}
+    description = driver.get("fullDescription") if isinstance(driver, dict) else None
+    text = description.get("text") if isinstance(description, dict) else None
+    if not isinstance(text, str):
+        problems.append("tool.driver.fullDescription.text is missing")
+    else:
+        for sentence in QUALIFICATIONS:
+            if sentence not in text:
+                problems.append("driver description is missing a required qualification")
+                break
+    return problems
+
+
+def sarif_document_problems(
+    report: dict[str, Any],
+    sarif: Any,
+    *,
+    checkout_root: Path,
+    path_prefix: str = DEFAULT_SARIF_PATH_PREFIX,
+) -> list[str]:
+    """General consumer checks: SARIF must represent the supplied canonical report.
+
+    Fixture-specific representative locations are not required. A genuine
+    zero-candidate report with an empty results array is valid.
+    """
+    problems: list[str] = []
+    if not isinstance(sarif, dict):
+        return ["SARIF document must be a JSON object"]
+    if sarif.get("version") != SARIF_VERSION:
+        problems.append("SARIF version is not 2.1.0")
+    runs = sarif.get("runs")
+    if not isinstance(runs, list) or len(runs) != 1:
+        problems.append("SARIF must contain exactly one run")
+        return problems
+    run = runs[0]
+    if not isinstance(run, dict):
+        problems.append("SARIF runs[0] must be a JSON object")
+        return problems
+    tool = _require_object(run.get("tool"), "runs[0].tool", problems)
+    if tool is not None:
+        driver = _require_object(tool.get("driver"), "runs[0].tool.driver", problems)
+        if driver is not None and driver.get("name") != "TACS":
+            problems.append("tool.driver.name is not TACS")
+    problems.extend(_run_qualification_problems(run))
+    results = run.get("results")
+    if not isinstance(results, list):
+        problems.append("runs[0].results must be a JSON array")
+        return problems
+
+    candidates = report.get("candidates")
+    if not isinstance(candidates, list):
+        problems.append("report candidates must be a JSON array")
+        return problems
+    if len(results) != len(candidates):
+        problems.append("SARIF result count does not match the canonical candidate count")
+
+    by_id: dict[str, dict[str, Any]] = {}
+    duplicate_candidate_ids = False
+    for index, candidate in enumerate(candidates):
+        if not isinstance(candidate, dict):
+            problems.append(f"candidates[{index}] must be a JSON object")
+            continue
+        cid = candidate.get("candidate_id")
+        if not isinstance(cid, str) or not cid:
+            problems.append(f"candidates[{index}].candidate_id is missing")
+            continue
+        if cid in by_id:
+            duplicate_candidate_ids = True
+        by_id[cid] = candidate
+    if duplicate_candidate_ids:
+        problems.append("canonical report contains duplicate candidate ids")
+
+    seen_ids: list[str] = []
+    for index, result in enumerate(results):
+        where = f"results[{index}]"
+        if not isinstance(result, dict):
+            problems.append(f"{where} must be a JSON object")
+            continue
+        if result.get("level") != "note":
+            problems.append(f"{where} severity is not note")
+        message = result.get("message")
+        text = message.get("text") if isinstance(message, dict) else None
+        if not isinstance(text, str):
+            problems.append(f"{where} message text is missing")
+        else:
+            if QUALIFICATIONS[0] not in text:
+                problems.append(f"{where} message lacks the required review qualification")
+            if "LLM analysis was not requested" not in text:
+                problems.append(f"{where} message lacks deterministic not-requested status")
+        props = result.get("properties")
+        if not isinstance(props, dict):
+            problems.append(f"{where} properties must be a JSON object")
+            continue
+        cid = props.get("tacsCandidateId")
+        if not isinstance(cid, str) or not cid:
+            problems.append(f"{where} is missing a candidate id")
+            continue
+        seen_ids.append(cid)
+        if props.get("tacsAssessmentAvailability") != "not_requested":
+            problems.append(f"{where} assessment availability is not deterministic not_requested")
+        if props.get("tacsAssessments") not in ([],):
+            if not isinstance(props.get("tacsAssessments"), list) or props.get("tacsAssessments"):
+                problems.append(f"{where} asserts model assessments on a deterministic report")
+        candidate = by_id.get(cid)
+        if candidate is None:
+            problems.append(f"{where} candidate id is not in the canonical report")
+            continue
+        expected_rule = expected_sarif_rule_id(candidate)
+        if expected_rule is None:
+            problems.append(f"{where} has no independently derivable rule identity")
+        elif result.get("ruleId") != expected_rule:
+            problems.append(f"{where} rule identity does not match the canonical candidate")
+        try:
+            expected_uri = expected_artifact_uri(str(candidate.get("file") or ""), path_prefix)
+        except CheckError as exc:
+            problems.append(str(exc))
+            continue
+        locations = result.get("locations")
+        if not isinstance(locations, list) or not locations or not isinstance(locations[0], dict):
+            problems.append(f"{where} location is missing")
+            continue
+        physical = locations[0].get("physicalLocation")
+        if not isinstance(physical, dict):
+            problems.append(f"{where} physical location is missing")
+            continue
+        artifact = physical.get("artifactLocation")
+        region = physical.get("region")
+        uri = artifact.get("uri") if isinstance(artifact, dict) else None
+        if not isinstance(uri, str):
+            problems.append(f"{where} artifact URI is missing")
+            continue
+        try:
+            decoded = _decode_artifact_uri(uri)
+        except CheckError as exc:
+            problems.append(str(exc))
+            continue
+        if decoded != expected_uri:
+            problems.append(f"{where} source path does not match the canonical candidate")
+        start_line = region.get("startLine") if isinstance(region, dict) else None
+        if type(start_line) is not int or start_line < 1:
+            problems.append(f"{where} start line is not a positive integer")
+            continue
+        candidate_line = candidate.get("line")
+        if type(candidate_line) is not int or start_line != candidate_line:
+            problems.append(f"{where} start line does not match the canonical candidate")
+        try:
+            source_path = resolve_checkout_file(checkout_root, uri)
+            with source_path.open("r", encoding="utf-8", errors="replace") as handle:
+                line_count = sum(1 for _ in handle)
+            if start_line > line_count:
+                problems.append(f"{where} start line is past the end of the source file")
+        except CheckError as exc:
+            problems.append(str(exc))
+        fingerprints = result.get("partialFingerprints")
+        if not isinstance(fingerprints, dict) or FINGERPRINT_PROPERTY not in fingerprints:
+            problems.append(f"{where} is missing the TACS fingerprint")
+
+    if len(seen_ids) != len(set(seen_ids)):
+        problems.append("SARIF results contain duplicate candidate ids")
+    if sorted(seen_ids) != sorted(by_id):
+        problems.append("SARIF candidate identity coverage does not match the canonical report")
+    dumped = json.dumps(sarif)
+    for marker in ("one_line_snippet", "source_snippet", "full_function"):
+        if marker in dumped:
+            problems.append("SARIF document contains a prohibited source-context marker")
+            break
+    return problems
+
+
+DEMO_BASELINE_REPRESENTATIVES = (
+    ("session.c", 14, "TACS-DISC-arithmetic_scanner"),
+    ("session.c", 21, "TACS-DISC-time_t_cast"),
+)
+
+
+def baseline_profile_problems(
+    report: dict[str, Any],
+    sarif: dict[str, Any],
+    *,
+    profile: str,
+    path_prefix: str = DEFAULT_SARIF_PATH_PREFIX,
+) -> list[str]:
+    """Fixture-specific expectations. Not part of general evidence validation."""
+    if profile != "demo":
+        return ["unknown baseline profile"]
+    problems: list[str] = []
+    results = ((sarif.get("runs") or [{}])[0].get("results")) if isinstance(sarif, dict) else None
+    if not isinstance(results, list):
+        return ["baseline profile requires a SARIF results array"]
+    present = set()
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        locations = result.get("locations") or []
+        if not locations or not isinstance(locations[0], dict):
+            continue
+        physical = locations[0].get("physicalLocation") or {}
+        uri = (physical.get("artifactLocation") or {}).get("uri")
+        line = (physical.get("region") or {}).get("startLine")
+        present.add((uri, line, result.get("ruleId")))
+    for filename, line, rule_id in DEMO_BASELINE_REPRESENTATIVES:
+        expected = (expected_artifact_uri(filename, path_prefix), line, rule_id)
+        if expected not in present:
+            problems.append("baseline profile is missing a representative result")
+    return problems
+
+
+def build_sarif_provenance(
+    *,
+    base: dict[str, Any],
+    sarif_sha256: str,
+    path_prefix: str,
+    result_count: int,
+    analysis_category: str,
+) -> dict[str, Any]:
+    provenance = json.loads(json.dumps(base))
+    evidence = provenance.setdefault("evidence", {})
+    evidence["sarif"] = {
+        "file": "findings.sarif",
+        "sha256": sarif_sha256,
+        "path_prefix": path_prefix,
+        "result_count": result_count,
+    }
+    provenance["sarif"] = {
+        "analysis_category": analysis_category,
+        "format": f"sarif-{SARIF_VERSION}",
+        "renderer": "tacs render --format sarif",
+    }
+    return provenance
+
+
+def verify_sarif_artifact(artifact_dir: Path) -> dict[str, Any]:
+    entries = sorted(artifact_dir.iterdir()) if artifact_dir.is_dir() else []
+    present = [p.name for p in entries]
+    if present != sorted(SARIF_ARTIFACT_FILES):
+        raise CheckError(
+            f"SARIF artifact directory holds {present}, expected exactly {sorted(SARIF_ARTIFACT_FILES)}"
+        )
+    irregular = [p.name for p in entries if p.is_symlink() or not p.is_file()]
+    if irregular:
+        raise CheckError(f"artifact entries must be regular files: {', '.join(irregular)}")
+    provenance = load_json_object(artifact_dir / "provenance.json", "provenance")
+    evidence = provenance.get("evidence")
+    if not isinstance(evidence, dict):
+        raise CheckError("provenance.json has no evidence section")
+    problems = []
+    for key, expected_file in SARIF_EVIDENCE_FILES.items():
+        entry = evidence.get(key)
+        if not isinstance(entry, dict) or entry.get("file") != expected_file:
+            problems.append(f"provenance evidence.{key}.file must be {expected_file}")
+        elif sha256_file(artifact_dir / expected_file) != entry.get("sha256"):
+            problems.append(f"{expected_file} does not match its provenance digest")
+    sarif_meta = provenance.get("sarif")
+    if not isinstance(sarif_meta, dict):
+        problems.append("provenance.sarif must be a JSON object")
+    else:
+        category = sarif_meta.get("analysis_category")
+        if not isinstance(category, str) or not category.startswith("/tacs/"):
+            problems.append("provenance.sarif.analysis_category is missing or invalid")
+    fail_with(problems, "SARIF artifact verification failed")
+    return provenance
+
+
+def render_sarif_summary(
+    report: dict[str, Any],
+    provenance: dict[str, Any],
+    artifact_name: str,
+    *,
+    sarif_sha256: str,
+    result_count: int,
+    upload_status: str = "pending upload",
+) -> str:
+    base = render_summary(report, provenance, artifact_name)
+    category = provenance.get("sarif", {}).get("analysis_category", DEFAULT_SARIF_CATEGORY)
+    extra = [
+        "",
+        "## SARIF code-scanning pilot",
+        "",
+        "| Item | Value |",
+        "| --- | --- |",
+        f"| SARIF results | {md_cell(result_count)} |",
+        f"| Analysis category | {md_cell(category)} |",
+        f"| Pre-upload SARIF SHA-256 | {md_cell(sarif_sha256)} |",
+        f"| Upload / processing | {md_cell(upload_status)} |",
+        "",
+        "GitHub code-scanning alerts are a downstream interpretation of this SARIF evidence.",
+        "Alert severity must not be read as confirmed vulnerability severity.",
+        "The retained `findings.sarif` is the pre-upload document; the upload action may enrich "
+        "fingerprints before submission.",
+        "",
+    ]
+    return base.rstrip() + "\n" + "\n".join(extra)
+
+
+def cmd_finalize_sarif(args: argparse.Namespace) -> None:
+    fail_with(
+        invocation_problems(
+            repository=args.repository,
+            checkout_sha=args.checkout_sha,
+            pr_head_sha=args.pr_head_sha,
+            event_name=args.event_name,
+            min_risk=args.min_risk,
+        ),
+        "invalid workflow inputs",
+    )
+    if not is_full_sha(args.expected_tacs_revision):
+        raise CheckError("expected TACS revision must be a full 40-character lowercase SHA")
+    env_source_path = portable_path(args.env_config)
+    path_prefix = args.sarif_path_prefix
+    if path_prefix != DEFAULT_SARIF_PATH_PREFIX:
+        # Allow only the approved demo prefix in this helper.
+        raise CheckError(
+            f"sarif path prefix {path_prefix!r} is not the approved demo prefix "
+            f"{DEFAULT_SARIF_PATH_PREFIX!r}"
+        )
+    category = args.analysis_category
+    if category != DEFAULT_SARIF_CATEGORY:
+        raise CheckError(
+            f"analysis category {category!r} is not the approved category "
+            f"{DEFAULT_SARIF_CATEGORY!r}"
+        )
+
+    tacs = verify_install(args.expected_tacs_revision)
+    config = validate_env_file(args.env_config)
+    report = load_json_object(args.report, "report")
+    fail_with(
+        report_problems(report, config, scan_root=args.scan_root),
+        "report failed consistency checks",
+    )
+    sarif = load_json_object(args.sarif, "SARIF document")
+    fail_with(
+        sarif_document_problems(
+            report,
+            sarif,
+            checkout_root=args.checkout_root,
+            path_prefix=path_prefix,
+        ),
+        "SARIF document failed consumer checks",
+    )
+    args.artifact_dir.mkdir(parents=True, exist_ok=True)
+    if any(args.artifact_dir.iterdir()):
+        raise CheckError(f"artifact directory {args.artifact_dir} is not empty")
+    report_sha256 = copy_exact(args.report, args.artifact_dir / "findings.json")
+    env_sha256 = copy_exact(args.env_config, args.artifact_dir / "env_config.json")
+    sarif_sha256 = copy_exact(args.sarif, args.artifact_dir / "findings.sarif")
+    base = build_provenance(
+        tacs=tacs,
+        report=report,
+        report_sha256=report_sha256,
+        env_source_path=env_source_path,
+        env_sha256=env_sha256,
+        rules_sha256=sha256_file(packaged_rules_path()),
+        repository=args.repository,
+        checkout_sha=args.checkout_sha,
+        pr_head_sha=args.pr_head_sha,
+        event_name=args.event_name,
+        min_risk=args.min_risk,
+    )
+    provenance = build_sarif_provenance(
+        base=base,
+        sarif_sha256=sarif_sha256,
+        path_prefix=path_prefix,
+        result_count=len(sarif["runs"][0]["results"]),
+        analysis_category=category,
+    )
+    (args.artifact_dir / "provenance.json").write_text(
+        json.dumps(provenance, indent=2) + "\n", encoding="utf-8"
+    )
+    verify_sarif_artifact(args.artifact_dir)
+    args.summary_out.write_text(
+        render_sarif_summary(
+            report,
+            provenance,
+            args.artifact_name,
+            sarif_sha256=sarif_sha256,
+            result_count=len(report["candidates"]),
+        ),
+        encoding="utf-8",
+    )
+    print(f"SARIF report valid; artifact assembled in {args.artifact_dir}")
+    print(f"pre-upload SARIF sha256={sarif_sha256}")
+
+
+def cmd_validate_sarif(args: argparse.Namespace) -> None:
+    report = load_json_object(args.report, "report")
+    sarif = load_json_object(args.sarif, "SARIF document")
+    fail_with(
+        sarif_document_problems(
+            report,
+            sarif,
+            checkout_root=args.checkout_root,
+            path_prefix=args.sarif_path_prefix,
+        ),
+        "SARIF document failed consumer checks",
+    )
+    if args.baseline_profile:
+        fail_with(
+            baseline_profile_problems(
+                report,
+                sarif,
+                profile=args.baseline_profile,
+                path_prefix=args.sarif_path_prefix,
+            ),
+            "baseline profile failed",
+        )
+    print(
+        f"SARIF valid: {len(sarif['runs'][0]['results'])} results; "
+        f"prefix={args.sarif_path_prefix!r}"
+    )
+
+
+def cmd_verify_sarif_artifact(args: argparse.Namespace) -> None:
+    provenance = verify_sarif_artifact(args.artifact_dir)
+    if args.expected_checkout_sha:
+        actual = provenance.get("consumer", {}).get("checkout_revision")
+        if actual != args.expected_checkout_sha:
+            raise CheckError(
+                f"artifact checkout revision is {actual!r}, expected {args.expected_checkout_sha!r}"
+            )
+    if args.expected_tacs_revision:
+        actual = provenance.get("tacs", {}).get("installed_revision")
+        if actual != args.expected_tacs_revision:
+            raise CheckError(
+                f"artifact TACS revision is {actual!r}, expected {args.expected_tacs_revision!r}"
+            )
+    if args.expected_sarif_sha256:
+        actual = provenance.get("evidence", {}).get("sarif", {}).get("sha256")
+        if actual != args.expected_sarif_sha256:
+            raise CheckError("artifact SARIF digest does not match the expected value")
+    if args.expected_category:
+        actual = provenance.get("sarif", {}).get("analysis_category")
+        if actual != args.expected_category:
+            raise CheckError(
+                f"artifact analysis category is {actual!r}, expected {args.expected_category!r}"
+            )
+    print(f"SARIF artifact verified: {', '.join(SARIF_ARTIFACT_FILES)}")
+
+
 # --- Commands ---------------------------------------------------------------------------
 
 
@@ -585,6 +1148,35 @@ def build_parser() -> argparse.ArgumentParser:
     art = sub.add_parser("verify-artifact")
     art.add_argument("--artifact-dir", type=Path, required=True)
     art.set_defaults(handler=cmd_verify_artifact)
+
+    fin_s = sub.add_parser("finalize-sarif")
+    for name in ("report", "env-config", "sarif", "artifact-dir", "summary-out", "checkout-root"):
+        fin_s.add_argument(f"--{name}", type=Path, required=True)
+    for name in ("scan-root", "expected-tacs-revision", "repository", "checkout-sha"):
+        fin_s.add_argument(f"--{name}", required=True)
+    fin_s.add_argument("--pr-head-sha", required=True, help="empty unless event is pull_request")
+    fin_s.add_argument("--event-name", required=True, choices=EVENTS)
+    fin_s.add_argument("--min-risk", required=True, choices=MIN_RISKS)
+    fin_s.add_argument("--artifact-name", required=True)
+    fin_s.add_argument("--sarif-path-prefix", default=DEFAULT_SARIF_PATH_PREFIX)
+    fin_s.add_argument("--analysis-category", default=DEFAULT_SARIF_CATEGORY)
+    fin_s.set_defaults(handler=cmd_finalize_sarif)
+
+    val = sub.add_parser("validate-sarif")
+    val.add_argument("--report", type=Path, required=True)
+    val.add_argument("--sarif", type=Path, required=True)
+    val.add_argument("--checkout-root", type=Path, required=True)
+    val.add_argument("--sarif-path-prefix", default=DEFAULT_SARIF_PATH_PREFIX)
+    val.add_argument("--baseline-profile", default="")
+    val.set_defaults(handler=cmd_validate_sarif)
+
+    vs = sub.add_parser("verify-sarif-artifact")
+    vs.add_argument("--artifact-dir", type=Path, required=True)
+    vs.add_argument("--expected-checkout-sha")
+    vs.add_argument("--expected-tacs-revision")
+    vs.add_argument("--expected-sarif-sha256")
+    vs.add_argument("--expected-category")
+    vs.set_defaults(handler=cmd_verify_sarif_artifact)
     return parser
 
 

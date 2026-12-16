@@ -10,9 +10,9 @@ This repository is a consumer of TACS, not part of it. It uses only the public `
 command, the rule catalog and environment schema shipped in the TACS package, and a small
 helper script of its own.
 
-Current scope: deterministic, artifact-based CI integration. TACS findings are not
-uploaded to GitHub code scanning, there is no SARIF output, and there is no released
-TACS GitHub Action; a future Action is planned in
+Current scope: deterministic, artifact-based CI integration, plus an optional SARIF
+code-scanning pilot workflow. A supported reusable TACS GitHub Action is still future
+work under
 [TACS issue #31](https://github.com/y2038-com/time_assurance_code_scanner/issues/31).
 
 ## What the workflow does
@@ -47,12 +47,98 @@ do, and the job summary then says the run was unsuccessful.
 To inspect a run, open it under the repository's **Actions** tab: the summary appears on
 the run page and the artifact under **Artifacts**.
 
-### Pinned scanner snapshot
 
-`TACS_REVISION` is a development commit of TACS that includes changes made after the
-0.2.0 release. That snapshot still reports package version `0.2.0`, but it is not the
-released 0.2.0 distribution, so the version string alone does not identify the scanner.
-Provenance records both the version and the exact commit.
+### SARIF code-scanning pilot
+
+[`.github/workflows/tacs-sarif.yml`](.github/workflows/tacs-sarif.yml) is a separate pilot
+that installs a newer TACS revision with SARIF export, renders `findings.sarif`, and
+uploads it to GitHub code scanning. It does **not** replace the artifact-only workflow.
+
+| Item | Value |
+| --- | --- |
+| Workflow | `tacs-sarif.yml` (scan job + upload job) |
+| TACS revision | `a617ac7bbc8d047f18c2c64c02c9ff744bf75300` (package version still `0.2.0`) |
+| Triggers | push to `main`; same-repository pull requests targeting `main`; `workflow_dispatch` |
+| Analysis category | `/tacs/deterministic/ilp32_signed_32bit` |
+| Artifact | `tacs-sarif-results` (`findings.json`, `env_config.json`, `provenance.json`, `findings.sarif`) |
+| Upload action | `github/codeql-action/upload-sarif` @ `536ab0cf…` (v4.39.7) |
+
+The scan job uses `contents: read` only. The upload job adds `security-events: write`,
+re-checks out the scanned revision, runs the demonstration consumer helper to verify
+artifact digests, and uploads the **pre-upload** SARIF. Splitting the jobs keeps
+elevated `security-events` permission out of scanner installation and execution. It
+does not create a boundary against workflow or helper code controlled by this
+repository. The official upload action may enrich fingerprints before submission;
+retained artifact bytes are the pre-upload document.
+
+SARIF source URIs must stay inside the `src` scan-root mapping. Paths that use
+absolute locations, traversal, malformed encodings, or symlink components are
+rejected.
+
+Rendering uses the public CLI, not a private renderer API:
+
+```bash
+tacs render findings.json --format sarif --sarif-path-prefix src --out findings.sarif
+```
+
+The canonical report remains the authority for candidate identity, source line, rule
+identity, and risk. SARIF is a consumer view: one result per candidate, repository-relative
+paths under `src`, and uniform `note` severity. Catalog hits keep their `TACS-RULE-*`
+identity. Discovered candidates without a catalog rule use `TACS-DISC-<discovery_method>`.
+The workflow does not treat SARIF `level` as a confirmed vulnerability severity.
+
+The four-file artifact keeps the SARIF document from before upload. The upload action may
+add `primaryLocationLineHash` when it submits the file. Retained artifact bytes are not
+claimed to equal the submitted payload.
+
+Fork pull requests and Dependabot pull requests do not run this workflow. A failed
+configuration check, scan, or render fails the scan job and skips upload, so a failed
+run cannot publish an empty result set in place of the failed analysis. Findings are
+not a required pull-request check.
+
+For `pull_request` events GitHub checks out a synthetic merge commit. Provenance records
+that scanned revision separately from the pull request head revision. Those two SHAs are
+not interchangeable.
+
+Findings are candidates for human review, not confirmed defects.
+A clean scan does not establish that the code is free of time rollover risks.
+
+### Observed code-scanning behavior
+
+These observations are from the feature branch and from a same-repository pull request.
+They are not verified default-branch behavior. No default-branch analysis has been
+uploaded. Alert numbers are not guaranteed to stay stable across arbitrary edits.
+
+- Repeating an identical upload created another analysis and did not duplicate the
+  existing feature-branch alerts.
+- Moving source lines kept an alert number when GitHub still matched the result, and
+  updated that alert's line. Inserting text that changes the upload action's rolling
+  line hash can mark the previous alert fixed on the branch and open a new alert number
+  even when the reported line text is unchanged. That hash is added by the upload
+  action; the pre-upload SARIF fingerprint is `tacs/v1` only.
+- Removing a candidate marked the corresponding feature-branch alert fixed. Restoring
+  the same source reopened the same alert number. That fixed state was the state on
+  `refs/heads/feature-sarif-code-scanning-pilot`. It was not a default-branch closure.
+- A successful scan with zero candidates uploaded an empty `results` array and one run.
+  GitHub then reported the earlier feature-branch alerts fixed. The default branch still
+  had no analysis.
+- An invalid target configuration failed before the scan. No SARIF artifact was
+  published, the upload job was skipped, and no new analysis was created. Existing
+  alerts stayed as they were.
+- Pull request annotations are not expected for alerts whose locations are outside the
+  pull request diff. A workflow-only change can still produce branch or pull-request
+  code-scanning results without inline annotations.
+
+
+### Pinned scanner snapshots
+
+Each workflow pins its own full TACS commit. Package version may still report `0.2.0`,
+so provenance records both the version and the exact commit.
+
+| Workflow | `TACS_REVISION` |
+| --- | --- |
+| `tacs-scan.yml` (Phase 1B artifact) | `9ca6e740eba5a07e1a9ca69678c919790584819a` |
+| `tacs-sarif.yml` (SARIF pilot) | `a617ac7bbc8d047f18c2c64c02c9ff744bf75300` |
 
 ## Target configuration
 
@@ -182,8 +268,12 @@ A reusable TACS GitHub Action is planned in
 
 ## Security and trust
 
-- The workflow uses `pull_request`, never `pull_request_target`. Pull requests from forks
-  run with a read-only token and no secrets; there are none to expose.
+- Both workflows use `pull_request`, never `pull_request_target`. The SARIF upload job
+  requests `security-events: write` only for pushes to `main`, manual dispatch, and
+  same-repository pull requests that are not from Dependabot. Fork pull requests are
+  not scanned or uploaded. The scan job does not receive `security-events: write`.
+  The upload job still executes this repository's consumer helper, so the job split is
+  not a boundary against workflow or helper code in a trusted same-repository change.
 - The workflow, scanner pin, helper and target configuration all come from the revision
   being tested, so a pull request can change what is scanned and how it is reported.
   Treat results as informational; the scan is not a required check.
@@ -191,9 +281,10 @@ A reusable TACS GitHub Action is planned in
   against the metadata pip records. That check confirms which source pip was asked to
   install; it is not independent supply-chain attestation. TACS's own Python dependencies
   are resolved at install time and are not pinned.
-- No provider credentials are configured and deterministic scanning makes no provider
-  requests (it also runs with networking disabled). Whether TACS looks up provider
-  credentials when LLM analysis is disabled is a separate question tracked in
+- No LLM credentials are configured. Deterministic scanning makes no LLM provider
+  requests. Installing TACS and uploading SARIF still use the network. This workflow
+  does not sandbox the scanner off the network. Whether TACS looks up provider
+  credentials when LLM analysis is disabled remains
   [TACS issue #67](https://github.com/y2038-com/time_assurance_code_scanner/issues/67).
 - `findings.json` contains source context (code snippets). Artifacts of this public
   repository are public by design. Private repositories using the same approach should

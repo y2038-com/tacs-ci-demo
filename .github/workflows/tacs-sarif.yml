@@ -1,0 +1,276 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Y2038.com LLC
+#
+# Pilot: deterministic TACS scan → SARIF → GitHub code scanning.
+# Informational review candidates; never treated as confirmed defects.
+# Existing Phase 1B workflow (.github/workflows/tacs-scan.yml) remains independent.
+
+name: TACS SARIF code-scanning pilot
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: tacs-sarif-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TACS_REVISION: a617ac7bbc8d047f18c2c64c02c9ff744bf75300
+  TACS_SCAN_ROOT: src
+  TACS_ENV_CONFIG: .tacs/target.env_config.json
+  TACS_MIN_RISK: medium
+  TACS_HELPER: .github/scripts/tacs_report.py
+  TACS_SARIF_CATEGORY: /tacs/deterministic/ilp32_signed_32bit
+  TACS_SARIF_PATH_PREFIX: src
+  TACS_ARTIFACT_NAME: tacs-sarif-results
+
+jobs:
+  scan:
+    name: Deterministic scan and SARIF render
+    # Same-repository pull requests only. Fork and Dependabot PRs are skipped.
+    # Push and manual dispatch stay available for the default branch after merge.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.actor != 'dependabot[bot]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      consumer_sha: ${{ steps.revisions.outputs.consumer_sha }}
+      sarif_sha256: ${{ steps.digests.outputs.sarif_sha256 }}
+      report_sha256: ${{ steps.digests.outputs.report_sha256 }}
+      candidate_count: ${{ steps.digests.outputs.candidate_count }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Record revisions
+        id: revisions
+        run: |
+          echo "consumer_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install TACS at the pinned revision
+        run: |
+          python -m venv "$RUNNER_TEMP/tacs-venv"
+          "$RUNNER_TEMP/tacs-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/tacs-venv/bin/python" -m pip install \
+            "time-assurance-code-scanner @ git+https://github.com/y2038-com/time_assurance_code_scanner.git@${TACS_REVISION}"
+          echo "$RUNNER_TEMP/tacs-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Verify installed scanner identity
+        run: |
+          python "$TACS_HELPER" verify-install --expected-revision "$TACS_REVISION"
+          tacs version
+
+      - name: Test consumer helper
+        run: python -m unittest discover -s tests -v
+
+      - name: Locate packaged rule catalog
+        run: |
+          rules="$(python "$TACS_HELPER" rules-path)"
+          echo "TACS_RULES=$rules" >> "$GITHUB_ENV"
+
+      - name: Validate target environment config
+        run: python "$TACS_HELPER" validate-env "$TACS_ENV_CONFIG"
+
+      - name: Run deterministic scan
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir tacs-work tacs-output
+          cd tacs-work
+          tacs scan \
+            --root "$GITHUB_WORKSPACE/$TACS_SCAN_ROOT" \
+            --rules "$TACS_RULES" \
+            --env-config "$GITHUB_WORKSPACE/$TACS_ENV_CONFIG" \
+            --llm none \
+            --min-risk "$TACS_MIN_RISK" \
+            --out "$RUNNER_TEMP/tacs-output/findings.json"
+
+      - name: Render SARIF
+        run: |
+          tacs render "$RUNNER_TEMP/tacs-output/findings.json" \
+            --format sarif \
+            --sarif-path-prefix "$TACS_SARIF_PATH_PREFIX" \
+            --out "$RUNNER_TEMP/tacs-output/findings.sarif"
+
+      - name: Assemble and verify SARIF artifact
+        id: digests
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python "$TACS_HELPER" finalize-sarif \
+            --report "$RUNNER_TEMP/tacs-output/findings.json" \
+            --sarif "$RUNNER_TEMP/tacs-output/findings.sarif" \
+            --env-config "$TACS_ENV_CONFIG" \
+            --scan-root "$TACS_SCAN_ROOT" \
+            --expected-tacs-revision "$TACS_REVISION" \
+            --repository "$GITHUB_REPOSITORY" \
+            --checkout-sha "$GITHUB_SHA" \
+            --checkout-root "$GITHUB_WORKSPACE" \
+            --pr-head-sha "${PR_HEAD_SHA:-}" \
+            --event-name "$GITHUB_EVENT_NAME" \
+            --min-risk "$TACS_MIN_RISK" \
+            --artifact-name "$TACS_ARTIFACT_NAME" \
+            --artifact-dir "$RUNNER_TEMP/tacs-sarif-artifact" \
+            --summary-out "$RUNNER_TEMP/tacs-sarif-summary.md" \
+            --sarif-path-prefix "$TACS_SARIF_PATH_PREFIX" \
+            --analysis-category "$TACS_SARIF_CATEGORY"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          prov = json.loads(Path(os.environ["RUNNER_TEMP"], "tacs-sarif-artifact", "provenance.json").read_text())
+          out = Path(os.environ["GITHUB_OUTPUT"])
+          with out.open("a", encoding="utf-8") as fh:
+              fh.write(f"sarif_sha256={prov['evidence']['sarif']['sha256']}\n")
+              fh.write(f"report_sha256={prov['evidence']['report']['sha256']}\n")
+              fh.write(f"candidate_count={prov['evidence']['sarif']['result_count']}\n")
+          PY
+
+      - name: Upload SARIF evidence artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tacs-sarif-results
+          path: |
+            ${{ runner.temp }}/tacs-sarif-artifact/findings.json
+            ${{ runner.temp }}/tacs-sarif-artifact/env_config.json
+            ${{ runner.temp }}/tacs-sarif-artifact/provenance.json
+            ${{ runner.temp }}/tacs-sarif-artifact/findings.sarif
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish scan job summary
+        run: cat "$RUNNER_TEMP/tacs-sarif-summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report unsuccessful scan job
+        if: failure()
+        run: |
+          {
+            echo "## TACS SARIF code-scanning pilot"
+            echo
+            echo "**Scan/render job unsuccessful.** SARIF was not uploaded. A successful time-assurance assessment or code-scanning ingestion must not be inferred from this workflow run."
+            echo
+            echo "Findings are candidates for human review, not confirmed defects."
+            echo
+            echo "A clean scan does not establish that the code is free of time rollover risks."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  upload:
+    name: Upload SARIF to code scanning
+    needs: scan
+    # A failed or skipped scan must not upload. Privileged upload stays on the
+    # same trusted events as the scan job.
+    if: >-
+      needs.scan.result == 'success' &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor != 'dependabot[bot]'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Check out the scanned revision
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.scan.outputs.consumer_sha }}
+          persist-credentials: false
+
+      - name: Verify checkout matches scanned revision
+        env:
+          EXPECTED_CONSUMER_SHA: ${{ needs.scan.outputs.consumer_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_CONSUMER_SHA"
+
+      - name: Download SARIF evidence artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: tacs-sarif-results
+          path: ${{ runner.temp }}/tacs-sarif-artifact
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify transferred evidence before upload
+        env:
+          EXPECTED_CONSUMER_SHA: ${{ needs.scan.outputs.consumer_sha }}
+          EXPECTED_SARIF_SHA256: ${{ needs.scan.outputs.sarif_sha256 }}
+          EXPECTED_REPORT_SHA256: ${{ needs.scan.outputs.report_sha256 }}
+        run: |
+          python "$TACS_HELPER" verify-sarif-artifact \
+            --artifact-dir "$RUNNER_TEMP/tacs-sarif-artifact" \
+            --expected-checkout-sha "$EXPECTED_CONSUMER_SHA" \
+            --expected-tacs-revision "$TACS_REVISION" \
+            --expected-sarif-sha256 "$EXPECTED_SARIF_SHA256" \
+            --expected-category "$TACS_SARIF_CATEGORY"
+          test "$(sha256sum "$RUNNER_TEMP/tacs-sarif-artifact/findings.sarif" | awk '{print $1}')" = "$EXPECTED_SARIF_SHA256"
+          test "$(sha256sum "$RUNNER_TEMP/tacs-sarif-artifact/findings.json" | awk '{print $1}')" = "$EXPECTED_REPORT_SHA256"
+
+      - name: Upload SARIF to GitHub code scanning
+        id: upload
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: ${{ runner.temp }}/tacs-sarif-artifact/findings.sarif
+          category: /tacs/deterministic/ilp32_signed_32bit
+          checkout_path: ${{ github.workspace }}
+          wait-for-processing: true
+
+      - name: Publish upload job summary
+        env:
+          CONSUMER_SHA: ${{ needs.scan.outputs.consumer_sha }}
+          CANDIDATE_COUNT: ${{ needs.scan.outputs.candidate_count }}
+          SARIF_SHA256: ${{ needs.scan.outputs.sarif_sha256 }}
+          SARIF_ID: ${{ steps.upload.outputs.sarif-id }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          {
+            echo "## TACS SARIF upload"
+            echo
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Consumer revision | \`$CONSUMER_SHA\` |"
+            echo "| TACS revision | \`$TACS_REVISION\` |"
+            echo "| Analysis category | \`$TACS_SARIF_CATEGORY\` |"
+            echo "| SARIF results | $CANDIDATE_COUNT |"
+            echo "| Pre-upload SARIF SHA-256 | \`$SARIF_SHA256\` |"
+            echo "| Upload SARIF ID | \`$SARIF_ID\` |"
+            echo "| Event | \`$EVENT_NAME\` |"
+            echo "| Pull request head | \`${PR_HEAD_SHA:-n/a}\` |"
+            echo "| Processing | wait-for-processing=true (action reported success) |"
+            echo
+            echo "Findings are candidates for human review, not confirmed defects."
+            echo
+            echo "A clean scan does not establish that the code is free of time rollover risks."
+            echo
+            echo "GitHub alert presentation is a downstream interpretation of the SARIF evidence."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report unsuccessful upload job
+        if: failure()
+        run: |
+          {
+            echo "## TACS SARIF upload"
+            echo
+            echo "**Upload/processing unsuccessful.** Do not infer successful code-scanning ingestion from this run."
+          } >> "$GITHUB_STEP_SUMMARY"
