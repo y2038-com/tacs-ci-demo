@@ -11,6 +11,8 @@
 int session_expiry(int ttl_seconds)
 {
     time_t now = time(NULL);
+    /* Phase 30C line-shift fixture. */
+    /* Harmless comment; expression semantics unchanged. */
     int expires_at = (int)(now + ttl_seconds);
     return expires_at;
 }
