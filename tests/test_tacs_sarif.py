@@ -27,7 +27,7 @@ CHECKOUT = "a" * 40
 CATEGORY = tacs_report.DEFAULT_SARIF_CATEGORY
 
 
-def make_sarif(candidates, *, prefix="src"):
+def make_sarif(candidates, *, prefix="src", uri_for=None):
     results = []
     rules = {}
     for candidate in candidates:
@@ -35,18 +35,20 @@ def make_sarif(candidates, *, prefix="src"):
         rules[rule_id] = {
             "id": rule_id,
             "shortDescription": {"text": rule_id},
-            "fullDescription": {"text": rule_id},
             "defaultConfiguration": {"level": "note"},
         }
         uri = f"{prefix}/{candidate['file']}"
+        if uri_for is not None:
+            uri = uri_for(candidate, uri)
         results.append(
             {
                 "ruleId": rule_id,
                 "level": "note",
                 "message": {
                     "text": (
-                        f"TACS review candidate: {candidate['symbol']} "
-                        "(Findings are candidates for human review, not confirmed defects.)"
+                        f"TACS review candidate: {candidate['symbol']}. "
+                        "LLM analysis was not requested. "
+                        f"{tacs_report.QUALIFICATIONS[0]}"
                     )
                 },
                 "locations": [
@@ -73,7 +75,19 @@ def make_sarif(candidates, *, prefix="src"):
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "runs": [
             {
-                "tool": {"driver": {"name": "TACS", "rules": list(rules.values())}},
+                "tool": {
+                    "driver": {
+                        "name": "TACS",
+                        "fullDescription": {
+                            "text": " ".join(tacs_report.QUALIFICATIONS)
+                        },
+                        "rules": list(rules.values()),
+                    }
+                },
+                "properties": {
+                    "tacsAnalysisStatus": "not_requested",
+                    "tacsQualifications": list(tacs_report.QUALIFICATIONS),
+                },
                 "columnKind": "unicodeCodePoints",
                 "results": results,
             }
@@ -140,80 +154,158 @@ class SarifValidationTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "repo"
         (self.root / "src").mkdir(parents=True)
-        session = self.root / "src" / "session.c"
-        # 21+ lines so startLine 21 is valid
-        session.write_text("\n".join(f"line{i}" for i in range(1, 30)) + "\n", encoding="utf-8")
+        (self.root / "src" / "session.c").write_text(
+            "\n".join(f"line{i}" for i in range(1, 40)) + "\n", encoding="utf-8"
+        )
+        (self.root / "src" / "other.c").write_text("int x;\n", encoding="utf-8")
 
-    def test_valid_sarif(self):
+    def problems(self, report, sarif):
+        return tacs_report.sarif_document_problems(
+            report, sarif, checkout_root=self.root, path_prefix="src"
+        )
+
+    def test_original_baseline_and_profile(self):
         candidates = demo_candidates()
         report = make_report_for(candidates)
         sarif = make_sarif(candidates)
+        self.assertEqual(self.problems(report, sarif), [])
         self.assertEqual(
-            tacs_report.sarif_document_problems(
-                report, sarif, checkout_root=self.root, path_prefix="src"
-            ),
-            [],
+            tacs_report.baseline_profile_problems(report, sarif, profile="demo"), []
         )
 
-    def test_count_mismatch(self):
+    def test_moved_lines_pass_general_validation_and_fail_baseline_profile(self):
+        candidates = demo_candidates()
+        for candidate in candidates:
+            candidate["line"] += 2
+        report = make_report_for(candidates)
+        sarif = make_sarif(candidates)
+        self.assertEqual(self.problems(report, sarif), [])
+        self.assertTrue(
+            tacs_report.baseline_profile_problems(report, sarif, profile="demo")
+        )
+
+    def test_removed_representative_and_neither_representative(self):
+        one = [c for c in demo_candidates() if c["candidate_id"] != "c-cast"]
+        report = make_report_for(one)
+        sarif = make_sarif(one)
+        self.assertEqual(self.problems(report, sarif), [])
+        self.assertTrue(tacs_report.baseline_profile_problems(report, sarif, profile="demo"))
+        other = [c for c in demo_candidates() if c["candidate_id"] == "c-time"]
+        report = make_report_for(other)
+        sarif = make_sarif(other)
+        self.assertEqual(self.problems(report, sarif), [])
+        self.assertTrue(tacs_report.baseline_profile_problems(report, sarif, profile="demo"))
+
+    def test_zero_candidate_report(self):
+        report = make_report_for([])
+        report["meta"]["candidate_summary"].update(
+            total=0, grouped=0, ungrouped=0, functions_with_candidates=0, findings=0
+        )
+        report["meta"]["assessment_summary"]["findings"] = 0
+        report["findings"] = []
+        sarif = make_sarif([])
+        self.assertEqual(self.problems(report, sarif), [])
+
+    def test_count_mismatch_and_malformed_empty_results(self):
         candidates = demo_candidates()
         report = make_report_for(candidates)
         sarif = make_sarif(candidates[:-1])
-        problems = tacs_report.sarif_document_problems(
-            report, sarif, checkout_root=self.root, path_prefix="src", require_representatives=False
-        )
-        self.assertTrue(any("result count" in p for p in problems))
+        self.assertTrue(any("result count" in p for p in self.problems(report, sarif)))
+        sarif = make_sarif([])
+        sarif["runs"][0]["results"] = {}
+        self.assertTrue(any("results" in p for p in self.problems(report, sarif)))
 
-    def test_identity_mismatch(self):
+    def test_identity_mismatch_and_duplicates(self):
         candidates = demo_candidates()
         report = make_report_for(candidates)
         sarif = make_sarif(candidates)
         sarif["runs"][0]["results"][0]["properties"]["tacsCandidateId"] = "other"
-        problems = tacs_report.sarif_document_problems(
-            report, sarif, checkout_root=self.root, path_prefix="src", require_representatives=False
-        )
-        self.assertTrue(any("identity coverage" in p for p in problems))
+        self.assertTrue(any("identity coverage" in p or "not in the canonical" in p for p in self.problems(report, sarif)))
+        sarif = make_sarif(candidates)
+        sarif["runs"][0]["results"][1]["properties"]["tacsCandidateId"] = candidates[0]["candidate_id"]
+        self.assertTrue(any("duplicate" in p for p in self.problems(report, sarif)))
 
-    def test_bad_uri_and_missing_file(self):
+    def test_exchanged_locations_and_wrong_file_or_line(self):
         candidates = demo_candidates()
         report = make_report_for(candidates)
         sarif = make_sarif(candidates)
-        sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"][
-            "uri"
-        ] = "src/../etc/passwd"
-        problems = tacs_report.sarif_document_problems(
-            report, sarif, checkout_root=self.root, path_prefix="src", require_representatives=False
-        )
-        self.assertTrue(problems)
+        first = sarif["runs"][0]["results"][0]["locations"]
+        second = sarif["runs"][0]["results"][1]["locations"]
+        sarif["runs"][0]["results"][0]["locations"] = second
+        sarif["runs"][0]["results"][1]["locations"] = first
+        self.assertTrue(any("does not match" in p for p in self.problems(report, sarif)))
+        sarif = make_sarif(candidates)
+        sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] = "src/other.c"
+        self.assertTrue(any("source path" in p for p in self.problems(report, sarif)))
+        sarif = make_sarif(candidates)
+        sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"]["startLine"] = 13
+        self.assertTrue(any("start line" in p for p in self.problems(report, sarif)))
 
-    def test_out_of_range_line(self):
+    def test_wrong_rule_and_encoded_uri(self):
+        candidates = demo_candidates()
+        report = make_report_for(candidates)
+        sarif = make_sarif(candidates)
+        sarif["runs"][0]["results"][2]["ruleId"] = "TACS-RULE-9999"
+        self.assertTrue(any("rule identity" in p for p in self.problems(report, sarif)))
+        sarif = make_sarif(candidates, uri_for=lambda c, uri: uri.replace("session.c", "session%2Ec"))
+        # %2E decodes to '.' which is a path segment character, not a separator; session%2Ec is one name.
+        # Use encoding of a slash-free file that still decodes to session.c: s%65ssion.c is session.c
+        sarif = make_sarif(candidates, uri_for=lambda c, uri: uri.replace("session.c", "s%65ssion.c"))
+        self.assertEqual(self.problems(report, sarif), [])
+
+    def test_unsafe_uri_is_not_echoed(self):
+        candidates = demo_candidates()
+        report = make_report_for(candidates)
+        sarif = make_sarif(candidates)
+        secret = "src/../SECRET_PATH_TOKEN"
+        sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] = secret
+        problems = self.problems(report, sarif)
+        self.assertTrue(problems)
+        self.assertNotIn("SECRET_PATH_TOKEN", " ".join(problems))
+
+    def test_symlink_rejected(self):
+        link = self.root / "src" / "linked.c"
+        try:
+            link.symlink_to(self.root / "src" / "session.c")
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unsupported")
+        candidates = demo_candidates()
+        candidates[0]["file"] = "linked.c"
+        report = make_report_for(candidates)
+        sarif = make_sarif(candidates)
+        self.assertTrue(any("symlink" in p for p in self.problems(report, sarif)))
+
+    def test_qualification_and_status(self):
+        candidates = demo_candidates()
+        report = make_report_for(candidates)
+        sarif = make_sarif(candidates)
+        sarif["runs"][0]["results"][0]["message"]["text"] = "Please request human review."
+        self.assertTrue(any("review qualification" in p for p in self.problems(report, sarif)))
+        sarif = make_sarif(candidates)
+        sarif["runs"][0]["results"][0]["level"] = "error"
+        self.assertTrue(any("severity" in p for p in self.problems(report, sarif)))
+        sarif = make_sarif(candidates)
+        sarif["runs"][0]["results"][0]["properties"]["tacsAssessmentAvailability"] = "associated"
+        self.assertTrue(any("assessment availability" in p for p in self.problems(report, sarif)))
+        sarif = make_sarif([])
+        sarif["runs"][0]["properties"]["tacsQualifications"] = ["not the contract"]
+        report = make_report_for([])
+        report["findings"] = []
+        report["meta"]["candidate_summary"].update(total=0, grouped=0, ungrouped=0, functions_with_candidates=0, findings=0)
+        report["meta"]["assessment_summary"]["findings"] = 0
+        self.assertTrue(any("qualification" in p for p in self.problems(report, sarif)))
+
+    def test_bad_uri_and_out_of_range_line(self):
+        candidates = demo_candidates()
+        report = make_report_for(candidates)
+        sarif = make_sarif(candidates)
+        sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] = "src/../etc/passwd"
+        self.assertTrue(self.problems(report, sarif))
         candidates = demo_candidates()
         candidates[0]["line"] = 999
         report = make_report_for(candidates)
         sarif = make_sarif(candidates)
-        problems = tacs_report.sarif_document_problems(
-            report, sarif, checkout_root=self.root, path_prefix="src", require_representatives=False
-        )
-        self.assertTrue(any("exceeds" in p for p in problems))
-
-    def test_wrong_level(self):
-        candidates = demo_candidates()
-        report = make_report_for(candidates)
-        sarif = make_sarif(candidates)
-        sarif["runs"][0]["results"][0]["level"] = "error"
-        problems = tacs_report.sarif_document_problems(
-            report, sarif, checkout_root=self.root, path_prefix="src", require_representatives=False
-        )
-        self.assertTrue(any("level" in p for p in problems))
-
-    def test_missing_representative(self):
-        candidates = [c for c in demo_candidates() if c["candidate_id"] != "c-cast"]
-        report = make_report_for(candidates)
-        sarif = make_sarif(candidates)
-        problems = tacs_report.sarif_document_problems(
-            report, sarif, checkout_root=self.root, path_prefix="src", require_representatives=True
-        )
-        self.assertTrue(any("TACS-DISC-time_t_cast" in p for p in problems))
+        self.assertTrue(any("past the end" in p or "start line" in p for p in self.problems(report, sarif)))
 
 
 class SarifFinalizeTests(unittest.TestCase):

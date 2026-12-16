@@ -180,8 +180,10 @@ jobs:
           persist-credentials: false
 
       - name: Verify checkout matches scanned revision
+        env:
+          EXPECTED_CONSUMER_SHA: ${{ needs.scan.outputs.consumer_sha }}
         run: |
-          test "$(git rev-parse HEAD)" = "${{ needs.scan.outputs.consumer_sha }}"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_CONSUMER_SHA"
 
       - name: Download SARIF evidence artifact
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
@@ -195,15 +197,19 @@ jobs:
           python-version: "3.12"
 
       - name: Verify transferred evidence before upload
+        env:
+          EXPECTED_CONSUMER_SHA: ${{ needs.scan.outputs.consumer_sha }}
+          EXPECTED_SARIF_SHA256: ${{ needs.scan.outputs.sarif_sha256 }}
+          EXPECTED_REPORT_SHA256: ${{ needs.scan.outputs.report_sha256 }}
         run: |
           python "$TACS_HELPER" verify-sarif-artifact \
             --artifact-dir "$RUNNER_TEMP/tacs-sarif-artifact" \
-            --expected-checkout-sha "${{ needs.scan.outputs.consumer_sha }}" \
+            --expected-checkout-sha "$EXPECTED_CONSUMER_SHA" \
             --expected-tacs-revision "$TACS_REVISION" \
-            --expected-sarif-sha256 "${{ needs.scan.outputs.sarif_sha256 }}" \
+            --expected-sarif-sha256 "$EXPECTED_SARIF_SHA256" \
             --expected-category "$TACS_SARIF_CATEGORY"
-          test "$(sha256sum "$RUNNER_TEMP/tacs-sarif-artifact/findings.sarif" | awk '{print $1}')" = "${{ needs.scan.outputs.sarif_sha256 }}"
-          test "$(sha256sum "$RUNNER_TEMP/tacs-sarif-artifact/findings.json" | awk '{print $1}')" = "${{ needs.scan.outputs.report_sha256 }}"
+          test "$(sha256sum "$RUNNER_TEMP/tacs-sarif-artifact/findings.sarif" | awk '{print $1}')" = "$EXPECTED_SARIF_SHA256"
+          test "$(sha256sum "$RUNNER_TEMP/tacs-sarif-artifact/findings.json" | awk '{print $1}')" = "$EXPECTED_REPORT_SHA256"
 
       - name: Upload SARIF to GitHub code scanning
         id: upload
@@ -215,18 +221,23 @@ jobs:
           wait-for-processing: true
 
       - name: Publish upload job summary
+        env:
+          CONSUMER_SHA: ${{ needs.scan.outputs.consumer_sha }}
+          CANDIDATE_COUNT: ${{ needs.scan.outputs.candidate_count }}
+          SARIF_SHA256: ${{ needs.scan.outputs.sarif_sha256 }}
+          SARIF_ID: ${{ steps.upload.outputs.sarif-id }}
         run: |
           {
             echo "## TACS SARIF upload"
             echo
             echo "| Item | Value |"
             echo "| --- | --- |"
-            echo "| Consumer revision | \`${{ needs.scan.outputs.consumer_sha }}\` |"
+            echo "| Consumer revision | \`$CONSUMER_SHA\` |"
             echo "| TACS revision | \`$TACS_REVISION\` |"
             echo "| Analysis category | \`$TACS_SARIF_CATEGORY\` |"
-            echo "| SARIF results | ${{ needs.scan.outputs.candidate_count }} |"
-            echo "| Pre-upload SARIF SHA-256 | \`${{ needs.scan.outputs.sarif_sha256 }}\` |"
-            echo "| Upload SARIF ID | \`${{ steps.upload.outputs.sarif-id }}\` |"
+            echo "| SARIF results | $CANDIDATE_COUNT |"
+            echo "| Pre-upload SARIF SHA-256 | \`$SARIF_SHA256\` |"
+            echo "| Upload SARIF ID | \`$SARIF_ID\` |"
             echo "| Processing | wait-for-processing=true (action reported success) |"
             echo
             echo "Findings are candidates for human review, not confirmed defects."

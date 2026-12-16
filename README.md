@@ -64,9 +64,16 @@ uploads it to GitHub code scanning. It does **not** replace the artifact-only wo
 | Upload action | `github/codeql-action/upload-sarif` @ `536ab0cf…` (v4.39.7) |
 
 The scan job uses `contents: read` only. The upload job adds `security-events: write`,
-re-checks out the scanned revision, verifies artifact digests, and uploads the
-**pre-upload** SARIF. The official upload action may enrich fingerprints before
-submission; retained artifact bytes are the pre-upload document.
+re-checks out the scanned revision, runs the demonstration consumer helper to verify
+artifact digests, and uploads the **pre-upload** SARIF. Splitting the jobs keeps
+elevated `security-events` permission out of scanner installation and execution. It
+does not create a boundary against workflow or helper code controlled by this
+repository. The official upload action may enrich fingerprints before submission;
+retained artifact bytes are the pre-upload document.
+
+SARIF source URIs must stay inside the `src` scan-root mapping. Paths that use
+absolute locations, traversal, malformed encodings, or symlink components are
+rejected.
 
 Findings are candidates for human review, not confirmed defects.
 A clean scan does not establish that the code is free of time rollover risks.
@@ -222,9 +229,10 @@ A reusable TACS GitHub Action is planned in
   against the metadata pip records. That check confirms which source pip was asked to
   install; it is not independent supply-chain attestation. TACS's own Python dependencies
   are resolved at install time and are not pinned.
-- No provider credentials are configured and deterministic scanning makes no provider
-  requests (it also runs with networking disabled). Whether TACS looks up provider
-  credentials when LLM analysis is disabled is a separate question tracked in
+- No LLM credentials are configured. Deterministic scanning makes no LLM provider
+  requests. Installing TACS and uploading SARIF still use the network. This workflow
+  does not sandbox the scanner off the network. Whether TACS looks up provider
+  credentials when LLM analysis is disabled remains
   [TACS issue #67](https://github.com/y2038-com/time_assurance_code_scanner/issues/67).
 - `findings.json` contains source context (code snippets). Artifacts of this public
   repository are public by design. Private repositories using the same approach should
