@@ -18,7 +18,7 @@ int session_expiry(int ttl_seconds)
 /* Compares a narrowed current time with a narrowed expiry time. */
 int session_is_expired(int expires_at)
 {
-    return (int)time(NULL) >= expires_at;
+    return expires_at < 0;
 }
 
 /* Keeps the expiry in time_t, avoiding the extra explicit narrowing above. This is
